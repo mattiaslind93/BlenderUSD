@@ -5,6 +5,7 @@ Each stage is identified by a UUID string. The cache maps UUIDs to StageEntry
 objects containing the Usd.Stage plus metadata about the stage's state.
 """
 
+import os
 import uuid
 from dataclasses import dataclass, field
 from typing import Optional
@@ -23,10 +24,14 @@ class StageEntry:
     collection_name: str = ""  # Root Blender collection name for this stage
     muted_layers: list = field(default_factory=list)
 
+    # Pipeline features
+    edit_layer_path: str = ""  # Path to the edit layer file on disk
+    auto_reload: bool = False  # Auto-reload when files change on disk
+    is_synced: bool = True  # True if disk files match our cache
+
     @property
     def display_name(self) -> str:
         if self.root_layer_path:
-            import os
             return os.path.basename(self.root_layer_path)
         return "In-Memory Stage"
 
@@ -111,6 +116,18 @@ class StageCache:
 
     def close_stage(self, stage_id: str):
         """Close and remove a stage from the cache."""
+        # Clean up file watcher
+        from .file_watcher import FileWatcher
+        FileWatcher.get().unwatch_stage(stage_id)
+
+        # Clean up edit layer
+        from .edit_layer import EditLayerManager
+        elm = EditLayerManager.get()
+        if elm.has_edit_layer(stage_id):
+            entry = self._stages.get(stage_id)
+            if entry:
+                elm.remove_edit_layer(entry.stage, stage_id)
+
         self._stages.pop(stage_id, None)
 
     def all_stage_ids(self) -> list[str]:
@@ -147,9 +164,70 @@ class StageCache:
 
         entry.stage.Reload()
         entry.last_frame = -1.0
+        entry.is_synced = True
+
+        # Update file watcher mtimes after reload
+        from .file_watcher import FileWatcher
+        watcher = FileWatcher.get()
+        watcher.update_stage_mtimes(stage_id, self.get_referenced_files(stage_id))
+
+    def get_referenced_files(self, stage_id: str) -> list[str]:
+        """Get all file paths referenced by a stage (root + sublayers + references).
+
+        Returns:
+            List of absolute file paths used by this stage.
+        """
+        entry = self._stages.get(stage_id)
+        if entry is None:
+            return []
+
+        files = set()
+        stage = entry.stage
+
+        # Root layer
+        if entry.root_layer_path:
+            files.add(os.path.abspath(entry.root_layer_path))
+
+        # Walk all layers used by the stage
+        try:
+            used_layers = stage.GetUsedLayers()
+            for layer in used_layers:
+                if layer.realPath:
+                    files.add(os.path.abspath(layer.realPath))
+        except Exception:
+            pass
+
+        # Exclude the edit layer from watching (we own that file)
+        from .edit_layer import EditLayerManager
+        edit_path = EditLayerManager.get().get_edit_layer_path(stage_id)
+        if edit_path:
+            files.discard(os.path.abspath(edit_path))
+
+        return list(files)
+
+    def setup_file_watching(self, stage_id: str, callback):
+        """Start watching all files for a stage.
+
+        Args:
+            stage_id: Stage UUID.
+            callback: Called with (stage_id, changed_filepath) on changes.
+        """
+        files = self.get_referenced_files(stage_id)
+        if files:
+            from .file_watcher import FileWatcher
+            FileWatcher.get().watch_stage_files(stage_id, files, callback)
+
+    def mark_out_of_date(self, stage_id: str):
+        """Mark a stage as having out-of-date files on disk."""
+        entry = self._stages.get(stage_id)
+        if entry:
+            entry.is_synced = False
 
     def serialize(self) -> list[dict]:
         """Serialize stage configuration for save/load persistence."""
+        from .edit_layer import EditLayerManager
+        elm = EditLayerManager.get()
+
         data = []
         for stage_id, entry in self._stages.items():
             data.append({
@@ -157,11 +235,16 @@ class StageCache:
                 "root_layer_path": entry.root_layer_path,
                 "collection_name": entry.collection_name,
                 "muted_layers": entry.muted_layers,
+                "edit_layer_path": elm.get_edit_layer_path(stage_id),
+                "auto_reload": entry.auto_reload,
             })
         return data
 
     def restore(self, data: list[dict]):
         """Restore stages from serialized configuration."""
+        from .edit_layer import EditLayerManager
+        elm = EditLayerManager.get()
+
         for item in data:
             filepath = item.get("root_layer_path", "")
             if not filepath:
@@ -171,6 +254,8 @@ class StageCache:
                 stage_id = item["stage_id"]
                 stage = Usd.Stage.Open(filepath)
                 if stage is None:
+                    print(f"[BlenderUSD] Warning: Could not open {filepath} "
+                          f"- file may have been moved or deleted")
                     continue
 
                 entry = StageEntry(
@@ -179,6 +264,7 @@ class StageCache:
                     session_layer=stage.GetSessionLayer(),
                     collection_name=item.get("collection_name", ""),
                     muted_layers=item.get("muted_layers", []),
+                    auto_reload=item.get("auto_reload", False),
                 )
 
                 # Re-apply muted layers
@@ -186,5 +272,16 @@ class StageCache:
                     stage.MuteLayer(layer_id)
 
                 self._stages[stage_id] = entry
+
+                # Restore edit layer if one was set
+                edit_layer_path = item.get("edit_layer_path", "")
+                if edit_layer_path and os.path.exists(edit_layer_path):
+                    try:
+                        elm.open_edit_layer(stage, stage_id, edit_layer_path)
+                        entry.edit_layer_path = edit_layer_path
+                    except Exception as e:
+                        print(f"[BlenderUSD] Failed to restore edit layer "
+                              f"{edit_layer_path}: {e}")
+
             except Exception as e:
                 print(f"[BlenderUSD] Failed to restore stage {filepath}: {e}")

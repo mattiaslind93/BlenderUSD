@@ -1,5 +1,8 @@
 """
-Depsgraph handler - syncs Blender transforms back to USD session layers.
+Depsgraph handler - syncs Blender transforms back to USD edit/session layers.
+
+When a USD-managed object is moved in Blender, the transform change is
+written to the stage's edit layer (pipeline file on disk) or session layer.
 """
 
 import bpy
@@ -12,7 +15,7 @@ _updating = False
 
 @bpy.app.handlers.persistent
 def on_depsgraph_update(scene, depsgraph):
-    """Write transform changes from Blender objects back to USD session layers."""
+    """Write transform changes from Blender objects back to USD layers."""
     global _updating
     if _updating:
         return
@@ -43,8 +46,9 @@ def on_depsgraph_update(scene, depsgraph):
             if entry is None:
                 continue
 
+            # Write to edit layer (or session layer if no edit layer)
             prim_sync.sync_blender_to_usd(
-                obj, entry.stage, entry.session_layer
+                obj, entry.stage, stage_id
             )
             entry.dirty = True
     finally:
